@@ -37,23 +37,60 @@ const App: React.FC = () => {
   const [analysis, setAnalysis] = useState<string>('');
   const [daysToPredict] = useState<number>(30);
   const [installPrompt, setInstallPrompt] = useState<any>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
+  const [useMockData, setUseMockData] = useState<boolean>(false);
+  const [debugInfo, setDebugInfo] = useState<string>('');
+
+  // تحقق من الاتصال بالإنترنت
+  useEffect(() => {
+    const updateOnlineStatus = () => {
+      const online = navigator.onLine;
+      setIsOnline(online);
+      console.log('✅ متصل بالإنترنت؟', online);
+      
+      if (!online) {
+        setDebugInfo(prev => prev + '\n🔴 فقدان الاتصال بالإنترنت');
+      }
+    };
+
+    updateOnlineStatus();
+    window.addEventListener('online', updateOnlineStatus);
+    window.addEventListener('offline', updateOnlineStatus);
+
+    return () => {
+      window.removeEventListener('online', updateOnlineStatus);
+      window.removeEventListener('offline', updateOnlineStatus);
+    };
+  }, []);
 
   // Initial Load
   const initializeData = useCallback(async () => {
+    if (!isOnline) {
+      alert("⚠️ لا يمكن تحميل البيانات بدون اتصال بالإنترنت");
+      setState(AppState.ERROR);
+      return;
+    }
+
     setState(AppState.LOADING_HISTORY);
+    setDebugInfo('🔄 جاري تحميل البيانات التاريخية...');
+    
     try {
       const history = await fetchHistoricalData(180);
       setStockData(history);
       setState(AppState.IDLE);
+      setDebugInfo(prev => prev + '\n✅ تم تحميل البيانات التاريخية بنجاح');
     } catch (e) {
       console.error(e);
       setState(AppState.ERROR);
+      setDebugInfo(prev => prev + '\n❌ فشل تحميل البيانات التاريخية');
     }
-  }, []);
+  }, [isOnline]);
 
   useEffect(() => {
-    initializeData();
-    
+    if (isOnline) {
+      initializeData();
+    }
+
     // PWA Install Prompt Listener
     const handleBeforeInstallPrompt = (e: any) => {
       e.preventDefault();
@@ -79,28 +116,151 @@ const App: React.FC = () => {
   };
 
   const handlePredict = async () => {
-    if (!apiKey) {
-      alert("الرجاء إدخال مفتاح Gemini API صالح في الزاوية العلوية.");
+    // التحقق من الاتصال أولاً
+    if (!isOnline) {
+      alert("⚠️ لا يوجد اتصال بالإنترنت. تحقق من الشبكة وحاول مرة أخرى.");
+      setDebugInfo(prev => prev + '\n🔴 محاولة تنبؤ بدون اتصال بالإنترنت');
+      return;
+    }
+
+    // إذا كان المستخدم يريد بيانات تجريبية أو API Key غير صالح
+    if (useMockData || !apiKey || apiKey.trim().length < 20) {
+      setState(AppState.THINKING);
+      setDebugInfo('🔄 وضع الاختبار: جاري توليد بيانات تجريبية...');
+      
+      setTimeout(() => {
+        const historical = stockData.filter(d => d.type === 'historical');
+        const lastPrice = historical.length > 0 ? historical[historical.length - 1].close : 4500;
+        
+        const mockResponse = {
+          analysis: `📊 **تحليل تجريبي** (وضع الاختبار)
+          
+          بناءً على تحليل ${historical.length} نقطة بيانات:
+          - الاتجاه العام: صعودي مع تقلبات متوسطة
+          - الدعم الرئيسي: ${(lastPrice * 0.95).toFixed(2)}
+          - المقاومة: ${(lastPrice * 1.05).toFixed(2)}
+          - التوصية: مراقبة الاختراقات فوق ${(lastPrice * 1.03).toFixed(2)}
+          
+          ⚠️ **ملاحظة**: هذا تحليل تجريبي. للحصول على تحليل حقيقي من Gemini AI، أدخل مفتاح API صالح من https://aistudio.google.com/app/apikey`,
+          
+          forecast: [...Array(daysToPredict)].map((_, i) => ({
+            date: new Date(Date.now() + (i + 1) * 86400000).toISOString().split('T')[0],
+            close: lastPrice + (Math.random() - 0.5) * 100,
+            type: 'forecast' as const
+          }))
+        };
+        
+        setStockData([...historical, ...mockResponse.forecast]);
+        setAnalysis(mockResponse.analysis);
+        setState(AppState.COMPLETE);
+        setDebugInfo(prev => prev + '\n✅ تم توليد تحليل تجريبي بنجاح');
+      }, 1500);
+      return;
+    }
+    
+    // التحقق من صحة API Key
+    if (!apiKey.startsWith('AIza')) {
+      alert("❌ مفتاح API غير صالح. يجب أن يبدأ بـ AIza");
       return;
     }
     
     // Filter only historical data for the API request
     const historical = stockData.filter(d => d.type === 'historical');
     
+    if (historical.length === 0) {
+      alert("📊 لا توجد بيانات تاريخية للتحليل.");
+      return;
+    }
+    
     setState(AppState.THINKING);
+    setDebugInfo('🔄 جاري الاتصال بـ Gemini AI...');
+    
+    // إضافة timeout لتجنب التجميد
+    const timeoutId = setTimeout(() => {
+      if (state === AppState.THINKING) {
+        alert("⏳ العملية تستغرق وقتاً طويلاً. تحقق من اتصال الإنترنت أو حاول استخدام وضع الاختبار.");
+        setState(AppState.IDLE);
+        setDebugInfo(prev => prev + '\n⏰ انتهت مهلة الطلب');
+      }
+    }, 45000);
+
     try {
+      setDebugInfo('📡 جاري إرسال الطلب إلى Gemini API...');
       const response = await generatePrediction(apiKey, historical, daysToPredict);
+      clearTimeout(timeoutId);
       
       // Combine historical + forecast
-      // We need to make sure the chart connects the last historical point to the first forecast point visually
-      // For simplicity in this demo, we just append them.
       setStockData([...historical, ...response.forecast]);
       setAnalysis(response.analysis);
       setState(AppState.COMPLETE);
-    } catch (e) {
-      console.error(e);
+      setDebugInfo(prev => prev + '\n✅ تم الحصول على تحليل من Gemini بنجاح');
+    } catch (error: any) {
+      clearTimeout(timeoutId);
+      console.error('Prediction error:', error);
+      
+      let errorMessage = "❌ فشل في التنبؤ. ";
+      
+      if (error.message?.includes('Failed to fetch')) {
+        errorMessage += "مشكلة في الاتصال بالإنترنت أو بالخادم.";
+      } else if (error.message?.includes('401') || error.message?.includes('403')) {
+        errorMessage += "مفتاح API غير صالح أو منتهي الصلاحية.";
+      } else if (error.message?.includes('quota')) {
+        errorMessage += "تم تجاوز الحد المسموح لـ API.";
+      } else if (error.message?.includes('network')) {
+        errorMessage += "مشكلة في الشبكة. تحقق من اتصالك.";
+      } else {
+        errorMessage += `خطأ: ${error.message || 'غير معروف'}`;
+      }
+      
+      alert(errorMessage);
       setState(AppState.ERROR);
+      setDebugInfo(prev => prev + `\n❌ خطأ في API: ${error.message}`);
+      
+      // اقتراح استخدام وضع الاختبار
+      if (confirm("هل تريد تجربة وضع الاختبار بالبيانات التجريبية؟")) {
+        setUseMockData(true);
+        setTimeout(() => handlePredict(), 500);
+      }
     }
+  };
+
+  // دالة لتنزيل التقرير
+  const downloadReport = () => {
+    if (stockData.length === 0) return;
+    
+    const historical = stockData.filter(d => d.type === 'historical');
+    const forecast = stockData.filter(d => d.type === 'forecast');
+    
+    const report = `
+تقرير تحليل الأسهم - توقعات فهد
+التاريخ: ${new Date().toLocaleDateString('ar-SA')}
+========================================
+
+📊 البيانات التاريخية (آخر ${historical.length} يوم):
+${historical.map(d => `${d.date}: $${d.close.toFixed(2)}`).join('\n')}
+
+🔮 التوقعات المستقبلية (${forecast.length} يوم القادمة):
+${forecast.map(d => `${d.date}: $${d.close.toFixed(2)} (متوقع)`).join('\n')}
+
+📈 التحليل:
+${analysis || 'لا يوجد تحليل متاح'}
+
+📊 ملخص:
+- آخر سعر إغلاق: $${historical[historical.length - 1]?.close.toFixed(2) || 'N/A'}
+- عدد أيام التوقع: ${daysToPredict}
+- حالة الاتصال: ${isOnline ? 'متصل' : 'غير متصل'}
+- وضع التشغيل: ${useMockData ? 'تجريبي' : 'حقيقي (Gemini AI)'}
+    `;
+    
+    const blob = new Blob([report], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `stock-report-${new Date().toISOString().split('T')[0]}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -120,6 +280,14 @@ const App: React.FC = () => {
             </h1>
           </div>
 
+          {/* مؤشر حالة الاتصال */}
+          <div className={`hidden sm:flex items-center gap-2 px-3 py-1 rounded-full ${isOnline ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}`}>
+            <div className={`w-2 h-2 rounded-full ${isOnline ? 'bg-emerald-500' : 'bg-red-500'}`}></div>
+            <span className="text-sm font-medium">
+              {isOnline ? '🟢 متصل' : '🔴 غير متصل'}
+            </span>
+          </div>
+
           {/* API Key Input Section */}
           <div className="flex items-center gap-3 w-full max-w-md mr-auto justify-end">
             {installPrompt && (
@@ -132,6 +300,15 @@ const App: React.FC = () => {
               </button>
             )}
 
+            {/* زر تبديل وضع الاختبار */}
+            <button
+              onClick={() => setUseMockData(!useMockData)}
+              className={`px-3 py-2 rounded-lg text-sm font-medium transition-colors border ${useMockData ? 'bg-yellow-500/20 text-yellow-400 border-yellow-500/30' : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'}`}
+              title={useMockData ? 'وضع الاختبار مفعل' : 'وضع الاختبار معطل'}
+            >
+              {useMockData ? '🔧 تجريبي' : '🤖 حقيقي'}
+            </button>
+
             <div className="relative w-full max-w-[200px] sm:max-w-[300px] group">
               <div className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none">
                 <KeyIcon />
@@ -140,7 +317,7 @@ const App: React.FC = () => {
                 type="password"
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
-                placeholder="مفتاح API..."
+                placeholder="مفتاح Gemini API..."
                 className="block w-full pr-10 pl-3 py-2 border border-slate-700 rounded-lg leading-5 bg-slate-800 text-slate-300 placeholder-slate-500 focus:outline-none focus:bg-slate-900 focus:border-blue-500 focus:ring-1 focus:ring-blue-500 sm:text-sm transition-all text-left dir-ltr"
                 dir="ltr" 
               />
@@ -151,7 +328,7 @@ const App: React.FC = () => {
                   rel="noreferrer"
                   className="text-xs text-blue-500 hover:text-blue-400 font-medium px-1"
                  >
-                   جلب
+                   جلب مفتاح
                  </a>
               </div>
             </div>
@@ -167,86 +344,124 @@ const App: React.FC = () => {
           <div className="lg:col-span-2 bg-slate-900/50 rounded-2xl border border-slate-800 p-6 flex flex-col justify-between">
             <div>
               <div className="flex items-center justify-between mb-2">
-                 <h2 className="text-2xl font-semibold">تحليلات S&P 500</h2>
-                 <span className="px-2 py-1 bg-purple-500/10 border border-purple-500/20 text-purple-300 rounded text-xs font-mono hidden sm:inline-block">
-                  الميزانية: 32 ألف رمز
-                </span>
+                 <h2 className="text-2xl font-semibold">تحليلات S&P 500 باستخدام الذكاء الاصطناعي</h2>
+                 <div className="flex items-center gap-2">
+                   <span className={`px-2 py-1 rounded text-xs font-mono ${useMockData ? 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/30' : 'bg-purple-500/10 text-purple-300 border border-purple-500/20'}`}>
+                    {useMockData ? 'وضع الاختبار' : 'Gemini AI'}
+                   </span>
+                 </div>
               </div>
               <p className="text-slate-400 mb-6">
-                محاكاة في الوقت الفعلي لبيانات السوق مع منطق طويل المدى من Gemini 3.0 للتنبؤ بالاتجاهات المستقبلية.
+                نظام تنبؤ متقدم للأسواق المالية باستخدام Gemini AI للتحليل والتوقعات المستقبلية.
+                {!isOnline && <span className="text-red-400 block mt-2">⚠️ أنت غير متصل بالإنترنت</span>}
               </p>
             </div>
             
             <div className="flex flex-wrap items-center gap-4">
               <button
                 onClick={handlePredict}
-                disabled={!apiKey || state === AppState.THINKING || state === AppState.LOADING_HISTORY}
+                disabled={(!apiKey && !useMockData) || state === AppState.THINKING || state === AppState.LOADING_HISTORY || !isOnline}
                 className={`
                   flex-1 sm:flex-none flex items-center justify-center gap-2 px-6 py-3 rounded-lg font-semibold transition-all
-                  ${!apiKey 
+                  ${(!apiKey && !useMockData) || !isOnline
                     ? 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700 opacity-50' 
                     : state === AppState.THINKING 
                       ? 'bg-slate-800 text-slate-400 cursor-not-allowed border border-slate-700'
-                      : 'bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white shadow-lg shadow-blue-900/20'
+                      : useMockData
+                        ? 'bg-gradient-to-r from-yellow-600 to-orange-600 hover:from-yellow-500 hover:to-orange-500 text-white shadow-lg shadow-yellow-900/20'
+                        : 'bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white shadow-lg shadow-blue-900/20'
                   }
                 `}
-                title={!apiKey ? "الرجاء إدخال مفتاح API في الأعلى لبدء التوقعات" : ""}
+                title={!isOnline ? "تحقق من اتصال الإنترنت" : (!apiKey && !useMockData) ? "أدخل مفتاح API أو شغل وضع الاختبار" : ""}
               >
                 {state === AppState.THINKING ? (
                   <>
                     <Spinner />
-                    <span className="animate-pulse">جاري التفكير...</span>
+                    <span className="animate-pulse">
+                      {useMockData ? 'جاري التحليل...' : 'Gemini AI يفكر...'}
+                    </span>
                   </>
                 ) : (
                   <>
                     <BrainIcon />
-                    {apiKey ? "توليد التوقعات" : "أدخل مفتاح API"}
+                    {useMockData ? 'تحليل تجريبي' : (apiKey ? 'تحليل بـ Gemini AI' : 'أدخل مفتاح API')}
                   </>
                 )}
               </button>
               
-              {state === AppState.COMPLETE && (
-                <button 
-                  onClick={initializeData} 
-                  className="px-4 py-3 text-slate-400 hover:text-white transition-colors"
-                >
-                  إعادة تعيين البيانات
-                </button>
-              )}
+              <div className="flex gap-2">
+                {state === AppState.COMPLETE && (
+                  <button 
+                    onClick={downloadReport}
+                    className="flex items-center gap-2 px-4 py-3 text-slate-300 bg-slate-800/50 rounded-lg hover:bg-slate-800 border border-slate-700"
+                  >
+                    <DownloadIcon />
+                    تنزيل التقرير
+                  </button>
+                )}
+                
+                {state === AppState.COMPLETE && (
+                  <button 
+                    onClick={initializeData} 
+                    className="px-4 py-3 text-slate-400 hover:text-white transition-colors border border-slate-700 rounded-lg hover:border-slate-600"
+                  >
+                    إعادة تحميل
+                  </button>
+                )}
 
-              {/* Mobile Install Button (Visible only on small screens if prompt available) */}
-              {installPrompt && (
-                <button
-                  onClick={handleInstallClick}
-                  className="md:hidden flex items-center gap-2 px-4 py-3 text-slate-300 bg-slate-800/50 rounded-lg hover:bg-slate-800 border border-slate-700"
+                {/* زر تصحيح */}
+                <button 
+                  onClick={() => {
+                    console.log('Debug Info:', debugInfo);
+                    alert('تم نسخ معلومات التصحيح إلى الكونسول');
+                  }}
+                  className="px-3 py-2 text-xs text-slate-500 hover:text-slate-300 border border-slate-800 rounded-lg"
+                  title="معلومات التصحيح"
                 >
-                  <DownloadIcon />
-                  تثبيت التطبيق
+                  🔧
                 </button>
-              )}
+              </div>
             </div>
           </div>
 
           {/* Current Status Card */}
           <div className="bg-slate-900/50 rounded-2xl border border-slate-800 p-6 flex flex-col justify-center">
-            <span className="text-slate-500 text-sm font-medium uppercase tracking-wider mb-1">آخر سعر إغلاق</span>
-            {stockData.length > 0 ? (
-              <div className="flex items-end gap-3" dir="ltr">
-                <span className="text-4xl font-bold text-white">
-                  ${stockData.filter(d => d.type === 'historical').slice(-1)[0]?.close.toFixed(2)}
-                </span>
-                <span className="text-emerald-400 text-sm font-medium mb-1.5">+1.24%</span>
+            <div className="space-y-4">
+              <div>
+                <span className="text-slate-500 text-sm font-medium uppercase tracking-wider mb-1">آخر سعر إغلاق</span>
+                {stockData.length > 0 ? (
+                  <div className="flex items-end gap-3" dir="ltr">
+                    <span className="text-4xl font-bold text-white">
+                      ${stockData.filter(d => d.type === 'historical').slice(-1)[0]?.close.toFixed(2)}
+                    </span>
+                    <span className="text-emerald-400 text-sm font-medium mb-1.5">+1.24%</span>
+                  </div>
+                ) : (
+                  <div className="h-10 w-32 bg-slate-800 rounded animate-pulse"></div>
+                )}
               </div>
-            ) : (
-              <div className="h-10 w-32 bg-slate-800 rounded animate-pulse"></div>
-            )}
-            <div className="mt-6 pt-6 border-t border-slate-800">
-              <div className="flex justify-between items-center mb-1">
-                <span className="text-slate-400 text-sm">أفق التوقعات</span>
-                <span className="text-white font-medium">30 يوم</span>
+              
+              <div className="pt-4 border-t border-slate-800">
+                <div className="flex justify-between items-center mb-1">
+                  <span className="text-slate-400 text-sm">أفق التوقعات</span>
+                  <span className="text-white font-medium">{daysToPredict} يوم</span>
+                </div>
+                <div className="w-full bg-slate-800 rounded-full h-1.5 mt-2">
+                  <div className="bg-blue-500 h-1.5 rounded-full" style={{ width: '100%' }}></div>
+                </div>
               </div>
-              <div className="w-full bg-slate-800 rounded-full h-1.5 mt-2">
-                <div className="bg-blue-500 h-1.5 rounded-full" style={{ width: '100%' }}></div>
+              
+              <div className="pt-4 border-t border-slate-800">
+                <div className="flex justify-between items-center">
+                  <span className="text-slate-400 text-sm">نقاط البيانات</span>
+                  <span className="text-white font-medium">{stockData.length}</span>
+                </div>
+                <div className="flex justify-between items-center mt-2">
+                  <span className="text-slate-400 text-sm">الحالة</span>
+                  <span className={`text-xs px-2 py-1 rounded ${isOnline ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}`}>
+                    {isOnline ? 'متصل' : 'غير متصل'}
+                  </span>
+                </div>
               </div>
             </div>
           </div>
@@ -257,38 +472,114 @@ const App: React.FC = () => {
           {state === AppState.LOADING_HISTORY && (
              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-slate-950/80 backdrop-blur-sm rounded-xl">
                <Spinner />
-               <p className="mt-4 text-slate-300">جاري جلب بيانات السوق...</p>
+               <p className="mt-4 text-slate-300">جاري تحميل بيانات السوق...</p>
              </div>
           )}
+          
+          {!isOnline && (
+            <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-slate-950/80 backdrop-blur-sm rounded-xl">
+              <div className="text-center p-8 max-w-md">
+                <div className="w-16 h-16 mx-auto mb-4 text-red-500">
+                  <svg fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
+                  </svg>
+                </div>
+                <h3 className="text-xl font-bold text-white mb-2">لا يوجد اتصال بالإنترنت</h3>
+                <p className="text-slate-400 mb-4">التطبيق يحتاج إلى اتصال بالإنترنت لتحميل البيانات.</p>
+                <button
+                  onClick={() => window.location.reload()}
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors"
+                >
+                  إعادة تحميل الصفحة
+                </button>
+              </div>
+            </div>
+          )}
+          
           <StockChart data={stockData} />
         </section>
 
         {/* AI Analysis Section */}
         {analysis && (
           <section className="bg-slate-900 border border-slate-800 rounded-xl p-6 md:p-8 animate-fade-in-up">
-            <div className="flex items-center gap-3 mb-4">
-              <div className="p-2 bg-emerald-500/10 rounded-lg">
-                <svg className="w-6 h-6 text-emerald-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                </svg>
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-3">
+                <div className="p-2 bg-emerald-500/10 rounded-lg">
+                  <svg className="w-6 h-6 text-emerald-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  </svg>
+                </div>
+                <h3 className="text-lg font-bold text-white">
+                  التحليل الاستراتيجي {useMockData ? '(وضع الاختبار)' : '(Gemini AI)'}
+                </h3>
               </div>
-              <h3 className="text-lg font-bold text-white">التحليل الاستراتيجي (Gemini 3.0)</h3>
+              <span className="text-xs text-slate-500">
+                {new Date().toLocaleDateString('ar-SA')}
+              </span>
             </div>
             <div className="prose prose-invert max-w-none">
-              <p className="text-slate-300 leading-relaxed text-lg text-right">
-                {analysis}
-              </p>
+              <div className="bg-slate-800/50 rounded-lg p-4 mb-4">
+                <p className="text-slate-300 leading-relaxed text-lg text-right whitespace-pre-line">
+                  {analysis}
+                </p>
+              </div>
+              
+              {useMockData && (
+                <div className="bg-yellow-500/10 border border-yellow-500/20 rounded-lg p-4 mt-4">
+                  <p className="text-yellow-400 text-sm text-right">
+                    ⚠️ هذا تحليل تجريبي. للحصول على تحليل حقيقي باستخدام الذكاء الاصطناعي Gemini، 
+                    أدخل مفتاح API صالح من{' '}
+                    <a 
+                      href="https://aistudio.google.com/app/apikey" 
+                      target="_blank" 
+                      rel="noreferrer"
+                      className="text-blue-400 hover:text-blue-300 underline"
+                    >
+                      Google AI Studio
+                    </a>
+                  </p>
+                </div>
+              )}
             </div>
           </section>
         )}
         
+        {/* معلومات للمطورين */}
+        {process.env.NODE_ENV === 'development' && (
+          <div className="bg-slate-900/30 border border-slate-800 rounded-xl p-4">
+            <details>
+              <summary className="cursor-pointer text-slate-400 text-sm">🔧 معلومات التصحيح (للمطورين)</summary>
+              <pre className="mt-2 text-xs text-slate-500 overflow-auto max-h-40">
+                {debugInfo || 'لا توجد معلومات تصريف حتى الآن'}
+              </pre>
+            </details>
+          </div>
+        )}
+        
         {/* Footer info */}
-        <footer className="text-center text-slate-600 text-xs pt-8">
-          <p>عرض تجريبي لتوقعات فهد. البيانات محاكاة لأغراض التوضيح.</p>
-          <p className="mt-1">
-            * هذا التطبيق يستبدل الواجهة الخلفية التقليدية Python بتكامل مباشر مع Gemini 3.0 في المتصفح 
-            لإجراء تنبؤات معقدة للسلاسل الزمنية باستخدام الذكاء الاصطناعي.
+        <footer className="text-center text-slate-600 text-xs pt-8 space-y-2">
+          <p>تطبيق توقعات فهد للأسواق المالية - إصدار 1.0.0</p>
+          <p className="text-slate-700">
+            💡 <strong>نصيحة:</strong> {useMockData 
+              ? 'جرب وضع Gemini AI للحصول على تحليل ذكي حقيقي!' 
+              : 'يمكنك استخدام وضع الاختبار إذا لم يكن لديك مفتاح API'}
           </p>
+          <div className="flex justify-center gap-4 mt-4">
+            <a 
+              href="https://aistudio.google.com/app/apikey" 
+              target="_blank" 
+              rel="noreferrer"
+              className="text-blue-500 hover:text-blue-400 text-sm"
+            >
+              احصل على مفتاح Gemini API
+            </a>
+            <button 
+              onClick={() => setUseMockData(!useMockData)}
+              className="text-slate-500 hover:text-slate-400 text-sm"
+            >
+              {useMockData ? 'التبديل إلى الوضع الحقيقي' : 'التبديل إلى وضع الاختبار'}
+            </button>
+          </div>
         </footer>
 
       </main>
